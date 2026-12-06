@@ -104,6 +104,23 @@ class LaunchParsingTest {
         assertNull(LaunchParsing.starterUrl("mLastHomeActivityStartRecord:\n  $playIntent"))
     }
 
+    @Test fun starterDetectsDatAndCallerPackage() {
+        val assistantDump = """
+            ACTIVITY MANAGER STARTER (dumpsys activity starter)
+              mStartActivity:
+                packageName=$yt processName=$yt
+                launchedFromUid=10059 launchedFromPackage=com.google.android.katniss launchedFromFeature=null userId=0
+                Intent { act=android.intent.action.VIEW dat=http://www.youtube.com/... flg=0x14000000 cmp=$shell }
+        """.trimIndent()
+        assertTrue(LaunchParsing.starterHasDat(assistantDump))
+        assertTrue(LaunchParsing.starterIsFromPackage(assistantDump, "com.google.android.katniss"))
+        assertFalse(LaunchParsing.starterIsFromPackage(assistantDump, "com.google.android.apps.tv.launcherx"))
+        assertFalse(LaunchParsing.starterHasDat(starterDump(
+            "      Intent { act=android.intent.action.MAIN cat=[android.intent.category.LAUNCHER] pkg=$yt cmp=$shell }"
+        )))
+        assertFalse(LaunchParsing.starterHasDat(starterDump(tizenIntent)))
+    }
+
     // --- dumpsys activity activities ---
 
     @Test fun activityRecordMatchesExactFlagsAndComponent() {

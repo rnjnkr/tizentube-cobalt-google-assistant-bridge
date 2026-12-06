@@ -52,10 +52,26 @@ object LaunchParsing {
      * start targeted official YouTube and its URL isn't redacted.
      */
     fun starterUrl(starterDump: String): String? {
-        val intentLine = starterDump.substringAfter("mStartActivity:", "")
-            .lineSequence().firstOrNull { it.trimStart().startsWith("Intent {") } ?: return null
+        val intentLine = starterIntentLine(starterDump) ?: return null
         return youTubeIntentUrl(intentLine)?.takeIf { !it.endsWith("/...") }
     }
+
+    /** True if the activity starter's most recent start has a `dat=` URI (even if redacted). */
+    fun starterHasDat(starterDump: String): Boolean {
+        val intentLine = starterIntentLine(starterDump) ?: return false
+        return YT_TARGET.matcher(intentLine).find() && intentLine.contains(" dat=")
+    }
+
+    /** True if the activity starter's most recent start was launched by [pkg]. */
+    fun starterIsFromPackage(starterDump: String, pkg: String): Boolean {
+        val block = starterDump.substringAfter("mStartActivity:", "")
+            .lineSequence().take(6).joinToString("\n")
+        return block.contains("launchedFromPackage=$pkg")
+    }
+
+    private fun starterIntentLine(starterDump: String): String? =
+        starterDump.substringAfter("mStartActivity:", "")
+            .lineSequence().firstOrNull { it.trimStart().startsWith("Intent {") }
 
     /**
      * The URL of an activity record in `dumpsys activity activities` whose Intent has exactly

@@ -8,6 +8,7 @@ import android.media.session.MediaSession
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -84,7 +85,7 @@ class YouTubeInterceptorService : AccessibilityService() {
 
         /** The resumed (foreground) activity in `dumpsys activity activities`. */
         private val RESUMED_ACTIVITY: Pattern =
-            Pattern.compile("mResumedActivity: ActivityRecord\\{\\S+ u\\d+ (\\S+)")
+            Pattern.compile("(?:mResumedActivity|topResumedActivity|ResumedActivity)[=:] ActivityRecord\\{\\S+ u\\d+ (\\S+)")
 
     }
 
@@ -98,18 +99,24 @@ class YouTubeInterceptorService : AccessibilityService() {
     private var lastLaunchAt = 0L
     private val launchSeq = AtomicInteger()
 
+    private enum class LaunchSource { LOGCAT, ACCESSIBILITY }
+
     /**
      * One YouTube launch being redirected. The redirect fires once both the URL lookup has
      * finished and YouTube's ShellActivity -> MainActivity hop has been seen, whichever
      * comes last. Only touched on the main thread.
      */
-    private class Launch(val id: Int, var hopSeen: Boolean) {
+    private class Launch(val id: Int, var hopSeen: Boolean, val fromLogcat: Boolean) {
         var url: String? = null
         var redirected = false
+        var redirectedAt = 0L
         var hopTimeout: Runnable? = null
     }
 
     private var current: Launch? = null
+
+    /** Last non-self package seen in TYPE_WINDOW_STATE_CHANGED; main thread only. */
+    private var lastWindowPackage: String? = null
 
     private val overlay by lazy { LaunchOverlay(this, TIZEN_PKG) }
     private val pins by lazy { PinStore(this) }
@@ -134,13 +141,20 @@ class YouTubeInterceptorService : AccessibilityService() {
         controllers?.let { stopYouTubeIn(it, "YouTube session became active") }
     }
 
+    /** Android 13+ restricts READ_LOGS in logcat; use AccessibilityEvent instead. */
+    private val useAccessibilityDetection = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         EventLog.init(this)
-        EventLog.i("Service connected; starting logcat watcher")
         // Load (or create) pins.txt now so a bad edit shows up in the log before it's needed.
         Thread({ pins.lookup("") }, "pins-load").start()
-        startLogcatWatcher()
+        if (useAccessibilityDetection) {
+            EventLog.i("Service connected; using accessibility watcher (Android ${Build.VERSION.RELEASE})")
+        } else {
+            EventLog.i("Service connected; starting logcat watcher")
+            startLogcatWatcher()
+        }
     }
 
     private fun startLogcatWatcher() {
@@ -162,13 +176,11 @@ class YouTubeInterceptorService : AccessibilityService() {
                     logcatProcess = proc
 
                     BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
-                        var line: String?
                         while (running) {
-                            line = reader.readLine() ?: break
-                            val l = line ?: continue
+                            val l = reader.readLine() ?: break
                             if (LaunchParsing.isYouTubeStart(l)) {
-                                EventLog.i("Detected YouTube launch: $l")
-                                handleLaunchDetected(l)
+                                EventLog.i("Detected YouTube launch (logcat): $l")
+                                mainHandler.post { onStartDetected(LaunchSource.LOGCAT, l, null, fromKatnissHint = false) }
                             }
                         }
                     }
@@ -192,49 +204,85 @@ class YouTubeInterceptorService : AccessibilityService() {
         }
     }
 
-    /** Called on the logcat watcher thread for every START line targeting official YouTube. */
-    private fun handleLaunchDetected(startLine: String) {
-        // YouTube's ShellActivity trampolines into MainActivity, producing a second START line.
-        // Treat it as part of the launch we're handling: don't re-read dumpsys (it can pick up a
-        // stale intent from an older YouTube task), just make sure TizenTube ends up on top.
+    /** Called on the main thread when a launch is detected via logcat or AccessibilityEvent. */
+    private fun onStartDetected(
+        source: LaunchSource,
+        startLine: String?,
+        className: String?,
+        fromKatnissHint: Boolean
+    ) {
+        // YouTube's ShellActivity trampolines into MainActivity, producing a second START / window
+        // event. Treat it as part of the launch we're handling: don't re-read dumpsys (it can pick
+        // up a stale intent from an older YouTube task), just make sure TizenTube ends up on top.
         val now = SystemClock.uptimeMillis()
         if (now - lastLaunchAt < DEBOUNCE_MS) {
-            mainHandler.post { onFollowUpStart() }
+            if (source == LaunchSource.ACCESSIBILITY && current?.fromLogcat == true) return
+            onFollowUpStart(source, className)
             return
         }
         lastLaunchAt = now
         val id = launchSeq.incrementAndGet()
-        val viaShell = startLine.contains("ShellActivity")
+        val fromLogcat = source == LaunchSource.LOGCAT
+        val viaShell = if (fromLogcat) {
+            startLine!!.contains("ShellActivity")
+        } else {
+            EventLog.i("Detected YouTube launch (accessibility): $className")
+            className?.contains("ShellActivity") == true
+        }
         // Only deep links (a dat= URL: "play …", "search for …") get redirected; "open YouTube"
         // and opening it from the launcher carry no link and are left alone.
-        val isDeepLink = startLine.contains(" dat=")
-        val fromAssistant = LaunchParsing.startUid(startLine).let { it != null && it == assistantUid }
-        mainHandler.post { beginLaunch(id, viaShell, isDeepLink) }
+        val isDeepLinkFromLogcat = fromLogcat && startLine!!.contains(" dat=")
+        val fromAssistantFromLogcat = fromLogcat &&
+            LaunchParsing.startUid(startLine!!).let { it != null && it == assistantUid }
 
-        // dumpsys takes 200-400 ms on this TV. Run it off the watcher thread so the hop's START
-        // line is seen as soon as it is logged rather than queued behind the lookup.
+        beginLaunch(
+            id,
+            viaShell,
+            showOverlayImmediately = isDeepLinkFromLogcat || fromKatnissHint,
+            fromLogcat = fromLogcat
+        )
+
+        // dumpsys takes 200-400 ms on this TV. Run it off the main/watcher thread so the hop
+        // event is seen as soon as it arrives rather than queued behind the lookup.
         Thread({
-            val raw = if (isDeepLink) extractUrlFromDumpsys(startLine) else null
-            val url = when {
-                raw != null -> applyPin(raw)
-                // The Assistant asked for something but its link is unreadable (e.g. the launcher's
-                // wake-up reset overwrote it): TizenTube is still where the user wants to be.
-                isDeepLink && fromAssistant -> {
-                    EventLog.i("Assistant link unreadable; opening TizenTube's home screen instead")
-                    TIZEN_HOME
+            val url: String?
+            val raw: String?
+            if (fromLogcat) {
+                raw = if (isDeepLinkFromLogcat) extractUrlFromDumpsys(startLine!!, null) else null
+                url = resolveRedirectUrl(raw, isDeepLinkFromLogcat, fromAssistantFromLogcat)
+            } else {
+                val starterDump = try {
+                    dumpsys("starter")
+                } catch (e: Exception) {
+                    EventLog.e("dumpsys starter failed", e)
+                    ""
                 }
-                else -> null
+                raw = extractUrlFromDumpsys(null, starterDump)
+                val isDeepLink = raw != null || LaunchParsing.starterHasDat(starterDump)
+                val fromAssistant = LaunchParsing.starterIsFromPackage(starterDump, ASSISTANT_PKG)
+                url = resolveRedirectUrl(raw, isDeepLink, fromAssistant)
             }
             val title = raw?.let { LaunchParsing.spokenTitle(it) }
             mainHandler.post { onUrlResolved(id, url, title) }
         }, "yt-url-lookup").start()
     }
 
-    private fun beginLaunch(id: Int, viaShell: Boolean, isDeepLink: Boolean) {
+    private fun resolveRedirectUrl(raw: String?, isDeepLink: Boolean, fromAssistant: Boolean): String? = when {
+        raw != null -> applyPin(raw)
+        // The Assistant asked for something but its link is unreadable (e.g. the launcher's
+        // wake-up reset overwrote it): TizenTube is still where the user wants to be.
+        isDeepLink && fromAssistant -> {
+            EventLog.i("Assistant link unreadable; opening TizenTube's home screen instead")
+            TIZEN_HOME
+        }
+        else -> null
+    }
+
+    private fun beginLaunch(id: Int, viaShell: Boolean, showOverlayImmediately: Boolean, fromLogcat: Boolean) {
         current?.hopTimeout?.let { mainHandler.removeCallbacks(it) }
-        if (isDeepLink) overlay.show()
+        if (showOverlayImmediately) overlay.show()
         // Only a ShellActivity launch hops; anything else can redirect as soon as the URL is known.
-        val launch = Launch(id, hopSeen = !viaShell)
+        val launch = Launch(id, hopSeen = !viaShell, fromLogcat = fromLogcat)
         current = launch
         if (viaShell) {
             EventLog.i("Waiting for YouTube's ShellActivity hop before redirecting")
@@ -250,15 +298,21 @@ class YouTubeInterceptorService : AccessibilityService() {
         }
     }
 
-    private fun onFollowUpStart() {
+    private fun onFollowUpStart(source: LaunchSource, className: String?) {
         val launch = current ?: return
         when {
             !launch.hopSeen -> {
+                if (source == LaunchSource.ACCESSIBILITY && className?.contains("ShellActivity") == true) return
                 EventLog.i("YouTube hop detected")
                 launch.hopSeen = true
                 maybeRedirect(launch)
             }
             launch.redirected -> {
+                if (source == LaunchSource.ACCESSIBILITY &&
+                    SystemClock.uptimeMillis() - launch.redirectedAt < 500L
+                ) {
+                    return
+                }
                 // YouTube came to the front again after we redirected (e.g. a hop that arrived
                 // after the timeout): put TizenTube back on top.
                 val url = launch.url ?: return
@@ -279,6 +333,7 @@ class YouTubeInterceptorService : AccessibilityService() {
             overlay.hide("no redirect")
             return
         }
+        if (!overlay.isShowing) overlay.show()
         title?.let { overlay.setTitle(it) }
         launch.url = url
         maybeRedirect(launch)
@@ -288,6 +343,7 @@ class YouTubeInterceptorService : AccessibilityService() {
         val url = launch.url
         if (launch.redirected || url == null || !launch.hopSeen) return
         launch.redirected = true
+        launch.redirectedAt = SystemClock.uptimeMillis()
         launch.hopTimeout?.let { mainHandler.removeCallbacks(it) }
         mainHandler.postDelayed({ redirectTo(url) }, HOP_SETTLE_MS)
     }
@@ -298,25 +354,27 @@ class YouTubeInterceptorService : AccessibilityService() {
      * provably belongs to this launch is used; otherwise we return null and let YouTube play
      * rather than redirect to a stale video.
      */
-    private fun extractUrlFromDumpsys(startLine: String): String? {
+    private fun extractUrlFromDumpsys(startLine: String?, preloadedStarterDump: String?): String? {
         return try {
             // 1. The activity starter's most recent start keeps its full intent even after the
             //    ShellActivity trampoline finishes. At detection time that is this launch (or its
             //    own trampoline hop); only trusted if it targeted official YouTube.
-            LaunchParsing.starterUrl(dumpsys("starter"))?.let { return it }
+            val starterDump = preloadedStarterDump ?: dumpsys("starter")
+            LaunchParsing.starterUrl(starterDump)?.let { return it }
 
             // 2. The launched activity's own record, while it is still alive. dumpsys may add
             //    flags of its own, so this only matches when they happen to be unchanged.
-            val wantFlg = LaunchParsing.startFlags(startLine)
-            val wantCmp = LaunchParsing.startComponent(startLine)
-            if (wantFlg != null && wantCmp != null) {
-                LaunchParsing.activityRecordUrl(dumpsys("activities"), wantFlg, wantCmp)?.let {
-                    EventLog.i("Starter record unusable; using matching activity record")
-                    return it
+            if (startLine != null) {
+                val wantFlg = LaunchParsing.startFlags(startLine)
+                val wantCmp = LaunchParsing.startComponent(startLine)
+                if (wantFlg != null && wantCmp != null) {
+                    LaunchParsing.activityRecordUrl(dumpsys("activities"), wantFlg, wantCmp)?.let {
+                        EventLog.i("Starter record unusable; using matching activity record")
+                        return it
+                    }
                 }
+                EventLog.w("Could not find this launch's intent (flg=$wantFlg cmp=$wantCmp); not redirecting")
             }
-
-            EventLog.w("Could not find this launch's intent (flg=$wantFlg cmp=$wantCmp); not redirecting")
             null
         } catch (e: Exception) {
             EventLog.e("dumpsys read failed", e)
@@ -356,6 +414,7 @@ class YouTubeInterceptorService : AccessibilityService() {
             }
         }
         mainHandler.post {
+            current?.redirectedAt = SystemClock.uptimeMillis()
             try {
                 startActivity(intent)
                 overlay.hideWithin(OVERLAY_AFTER_REDIRECT_MS)
@@ -435,12 +494,21 @@ class YouTubeInterceptorService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Detection is logcat-driven; window-state events are only used to lift the launch
-        // overlay once TizenTube's window has come to the front after a redirect.
-        if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
-            event.packageName == TIZEN_PKG && current?.redirected == true && overlay.isShowing
-        ) {
-            overlay.revealSoon()
+        if (event?.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+        val pkg = event.packageName?.toString() ?: return
+        when (pkg) {
+            TIZEN_PKG -> {
+                if (current?.redirected == true && overlay.isShowing) {
+                    overlay.revealSoon()
+                }
+            }
+            OFFICIAL_YT -> if (useAccessibilityDetection) {
+                val fromKatnissHint = lastWindowPackage == ASSISTANT_PKG
+                onStartDetected(LaunchSource.ACCESSIBILITY, null, event.className?.toString(), fromKatnissHint)
+            }
+        }
+        if (useAccessibilityDetection && pkg != packageName) {
+            lastWindowPackage = pkg
         }
     }
 
