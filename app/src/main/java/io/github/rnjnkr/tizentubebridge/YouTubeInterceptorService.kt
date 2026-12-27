@@ -74,14 +74,26 @@ class YouTubeInterceptorService : AccessibilityService() {
         /** How long after a redirect official YouTube's playback is stopped if it starts. */
         private const val YT_GUARD_MS = 15_000L
 
-        /** When to record which activity is in front after a redirect, for diagnosing issues. */
-        private const val FOREGROUND_CHECK_MS = 5_000L
+        /** When to check which activity is in front and whether playback started. */
+        private const val FOREGROUND_CHECK_MS = 3_500L
 
         /**
-         * Max time the launch overlay stays up after the redirect is sent, in case TizenTube was
-         * already in front and no window change is reported.
+         * Max time the launch overlay stays up after redirecting to a non-playback page (home or
+         * search), in case TizenTube was already in front and no window change is reported.
          */
         private const val OVERLAY_AFTER_REDIRECT_MS = 2_500L
+
+        /**
+         * Hard cap for the launch overlay while waiting for playback to start (covers cold starts
+         * and a 3.5s black-screen recovery relaunch).
+         */
+        private const val PLAYBACK_OVERLAY_CAP_MS = 8_000L
+
+        /** Pause after sending Home so TizenTube finishes suspending before recovery relaunch. */
+        private const val RECOVERY_HOME_SETTLE_MS = 800L
+
+        /** Ignore MediaSession playback callbacks right after redirect (may belong to the prior video). */
+        private const val MIN_PLAYBACK_REVEAL_DELAY_MS = 400L
 
         /** The resumed (foreground) activity in `dumpsys activity activities`. */
         private val RESUMED_ACTIVITY: Pattern =
@@ -108,6 +120,8 @@ class YouTubeInterceptorService : AccessibilityService() {
      */
     private class Launch(val id: Int, var hopSeen: Boolean, val fromLogcat: Boolean) {
         var url: String? = null
+        var title: String? = null
+        var awaitingPlayback = false
         var redirected = false
         var redirectedAt = 0L
         var hopTimeout: Runnable? = null
@@ -137,8 +151,12 @@ class YouTubeInterceptorService : AccessibilityService() {
     /** Uptime until which official YouTube's playback is stopped; main thread only. */
     private var guardUntil = 0L
     private val guardedCallbacks = mutableMapOf<MediaSession.Token, Pair<MediaController, MediaController.Callback>>()
+    private var tizenWatched: Triple<Int, MediaController, MediaController.Callback>? = null
     private val sessionsListener = MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
-        controllers?.let { stopYouTubeIn(it, "YouTube session became active") }
+        controllers?.let {
+            stopYouTubeIn(it, "YouTube session became active")
+            checkTizenPlaybackIn(it)
+        }
     }
 
     /** Android 13+ restricts READ_LOGS in logcat; use AccessibilityEvent instead. */
@@ -317,7 +335,7 @@ class YouTubeInterceptorService : AccessibilityService() {
                 // after the timeout): put TizenTube back on top.
                 val url = launch.url ?: return
                 EventLog.i("YouTube came to front again; redirecting on top of it")
-                mainHandler.postDelayed({ redirectTo(url) }, HOP_SETTLE_MS)
+                mainHandler.postDelayed({ redirectTo(url, launch.id) }, HOP_SETTLE_MS)
             }
             // Otherwise the hop was already seen and the URL lookup is still running;
             // maybeRedirect fires when it lands.
@@ -336,6 +354,7 @@ class YouTubeInterceptorService : AccessibilityService() {
         if (!overlay.isShowing) overlay.show()
         title?.let { overlay.setTitle(it) }
         launch.url = url
+        launch.title = title
         maybeRedirect(launch)
     }
 
@@ -345,7 +364,7 @@ class YouTubeInterceptorService : AccessibilityService() {
         launch.redirected = true
         launch.redirectedAt = SystemClock.uptimeMillis()
         launch.hopTimeout?.let { mainHandler.removeCallbacks(it) }
-        mainHandler.postDelayed({ redirectTo(url) }, HOP_SETTLE_MS)
+        mainHandler.postDelayed({ redirectTo(url, launch.id) }, HOP_SETTLE_MS)
     }
 
     /**
@@ -397,7 +416,7 @@ class YouTubeInterceptorService : AccessibilityService() {
         return output
     }
 
-    private fun redirectTo(url: String) {
+    private fun redirectTo(url: String, launchId: Int, isRecovery: Boolean = false) {
         val intent = if (url == TIZEN_HOME) {
             EventLog.i("Opening TizenTube")
             Intent(Intent.ACTION_MAIN).apply {
@@ -406,29 +425,38 @@ class YouTubeInterceptorService : AccessibilityService() {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
         } else {
-            EventLog.i("Redirecting to TizenTube: $url")
+            EventLog.i(if (isRecovery) "Relaunching TizenTube fresh: $url" else "Redirecting to TizenTube: $url")
             Intent(Intent.ACTION_VIEW).apply {
                 data = Uri.parse(url)
                 component = ComponentName(TIZEN_PKG, TIZEN_ACTIVITY)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             }
         }
+        val isPlayback = url != TIZEN_HOME && LaunchParsing.isPlaybackUrl(url)
         mainHandler.post {
-            current?.redirectedAt = SystemClock.uptimeMillis()
+            val launch = current?.takeIf { it.id == launchId }
+            launch?.redirectedAt = SystemClock.uptimeMillis()
+            launch?.awaitingPlayback = isPlayback
+            stopTizenWatch()
             try {
                 startActivity(intent)
-                overlay.hideWithin(OVERLAY_AFTER_REDIRECT_MS)
+                overlay.hideWithin(if (isPlayback) PLAYBACK_OVERLAY_CAP_MS else OVERLAY_AFTER_REDIRECT_MS)
             } catch (e: Exception) {
                 EventLog.e("Failed to launch TizenTube", e)
+                launch?.awaitingPlayback = false
                 overlay.hide("launch failed")
             }
-            startYouTubeGuard()
-            mainHandler.postDelayed({ logForeground() }, FOREGROUND_CHECK_MS)
+            startYouTubeGuard(watchTizen = isPlayback)
+            mainHandler.postDelayed({ checkForegroundAndPlayback(launchId, url, isRecovery) }, FOREGROUND_CHECK_MS)
         }
     }
 
-    /** Records which activity is in front, so the event log shows what the user actually saw. */
-    private fun logForeground() {
+    /**
+     * Records which activity is in front 5s after a redirect, and if TizenTube is in front for a
+     * playback URL without an active playing/buffering/paused MediaSession, relaunches it fresh
+     * to recover from a stuck black screen.
+     */
+    private fun checkForegroundAndPlayback(launchId: Int, url: String, isRecovery: Boolean) {
         Thread({
             val top = try {
                 RESUMED_ACTIVITY.matcher(dumpsys("activities")).let { if (it.find()) it.group(1) else "none" }
@@ -436,16 +464,58 @@ class YouTubeInterceptorService : AccessibilityService() {
                 "unknown ($e)"
             }
             EventLog.i("Foreground ${FOREGROUND_CHECK_MS / 1000}s after redirect: $top")
+            if (!isRecovery && LaunchParsing.isPlaybackUrl(url) && top.startsWith("$TIZEN_PKG/")) {
+                mainHandler.post { recoverIfStuck(launchId, url) }
+            }
         }, "yt-foreground-check").start()
+    }
+
+    private fun recoverIfStuck(launchId: Int, url: String) {
+        val launch = current ?: return
+        if (launch.id != launchId || !launch.awaitingPlayback) return
+        val hasPlayback = try {
+            sessionManager.getActiveSessions(listenerComponent).any { controller ->
+                controller.packageName == TIZEN_PKG &&
+                    isPlayingOrBuffering(controller.playbackState?.state)
+            }
+        } catch (_: SecurityException) {
+            return
+        }
+        if (hasPlayback) {
+            launch.awaitingPlayback = false
+            overlay.revealSoon()
+            stopTizenWatch()
+            return
+        }
+        EventLog.w("TizenTube in foreground with no playback ${FOREGROUND_CHECK_MS / 1000}s after redirect; restarting fresh")
+        overlay.show()
+        launch.title?.let { overlay.setTitle(it) }
+        overlay.hideWithin(PLAYBACK_OVERLAY_CAP_MS)
+        try {
+            startActivity(
+                Intent(Intent.ACTION_MAIN).apply {
+                    addCategory(Intent.CATEGORY_HOME)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            )
+        } catch (e: Exception) {
+            EventLog.e("Failed to go Home for recovery", e)
+        }
+        mainHandler.postDelayed({
+            if (current?.id == launchId) {
+                redirectTo(url, launchId, isRecovery = true)
+            }
+        }, RECOVERY_HOME_SETTLE_MS)
     }
 
     /**
      * For [YT_GUARD_MS] after a redirect, stop official YouTube's playback whenever its media
      * session shows up or starts playing. If YouTube got far enough to start the video in the
      * background, the TV's Cast service otherwise pulls YouTube back in front of TizenTube.
-     * Needs notification-listener access for [MediaListenerService].
+     * Also watches TizenTube's media session when [watchTizen] is true so the launch overlay can
+     * fade out as soon as playback starts. Needs notification-listener access for [MediaListenerService].
      */
-    private fun startYouTubeGuard() {
+    private fun startYouTubeGuard(watchTizen: Boolean = false) {
         guardUntil = SystemClock.uptimeMillis() + YT_GUARD_MS
         mainHandler.removeCallbacks(endGuard)
         mainHandler.postDelayed(endGuard, YT_GUARD_MS)
@@ -454,7 +524,9 @@ class YouTubeInterceptorService : AccessibilityService() {
                 sessionManager.addOnActiveSessionsChangedListener(sessionsListener, listenerComponent, mainHandler)
                 sessionsListenerRegistered = true
             }
-            stopYouTubeIn(sessionManager.getActiveSessions(listenerComponent), "YouTube session already active")
+            val sessions = sessionManager.getActiveSessions(listenerComponent)
+            stopYouTubeIn(sessions, "YouTube session already active")
+            if (watchTizen) checkTizenPlaybackIn(sessions)
         } catch (e: SecurityException) {
             EventLog.w("No notification-listener access; can't stop YouTube playback")
         }
@@ -463,7 +535,55 @@ class YouTubeInterceptorService : AccessibilityService() {
     private val endGuard = Runnable {
         for ((controller, callback) in guardedCallbacks.values) controller.unregisterCallback(callback)
         guardedCallbacks.clear()
+        stopTizenWatch()
     }
+
+    private fun stopTizenWatch() {
+        tizenWatched?.let { (_, controller, callback) ->
+            try {
+                controller.unregisterCallback(callback)
+            } catch (_: Exception) {
+            }
+        }
+        tizenWatched = null
+    }
+
+    private fun checkTizenPlaybackIn(controllers: List<MediaController>) {
+        val launch = current ?: return
+        if (!launch.awaitingPlayback) return
+        val controller = controllers.firstOrNull { it.packageName == TIZEN_PKG } ?: return
+        if (isPlayingOrBuffering(controller.playbackState?.state) &&
+            SystemClock.uptimeMillis() - launch.redirectedAt >= MIN_PLAYBACK_REVEAL_DELAY_MS
+        ) {
+            revealOnPlayback(launch)
+            return
+        }
+        if (tizenWatched?.first == launch.id && tizenWatched?.second?.sessionToken == controller.sessionToken) return
+        stopTizenWatch()
+        val launchId = launch.id
+        val callback = object : MediaController.Callback() {
+            override fun onPlaybackStateChanged(state: PlaybackState?) {
+                val active = current ?: return
+                if (active.id != launchId || !active.awaitingPlayback) return
+                if (isPlayingOrBuffering(state?.state) &&
+                    SystemClock.uptimeMillis() - active.redirectedAt >= MIN_PLAYBACK_REVEAL_DELAY_MS
+                ) {
+                    revealOnPlayback(active)
+                }
+            }
+        }
+        controller.registerCallback(callback, mainHandler)
+        tizenWatched = Triple(launchId, controller, callback)
+    }
+
+    private fun revealOnPlayback(launch: Launch) {
+        launch.awaitingPlayback = false
+        overlay.revealSoon()
+        stopTizenWatch()
+    }
+
+    private fun isPlayingOrBuffering(state: Int?): Boolean =
+        state == PlaybackState.STATE_PLAYING || state == PlaybackState.STATE_BUFFERING
 
     private fun stopYouTubeIn(controllers: List<MediaController>, why: String) {
         if (SystemClock.uptimeMillis() > guardUntil) return
@@ -498,7 +618,7 @@ class YouTubeInterceptorService : AccessibilityService() {
         val pkg = event.packageName?.toString() ?: return
         when (pkg) {
             TIZEN_PKG -> {
-                if (current?.redirected == true && overlay.isShowing) {
+                if (current?.redirected == true && current?.awaitingPlayback == false && overlay.isShowing) {
                     overlay.revealSoon()
                 }
             }
@@ -525,6 +645,8 @@ class YouTubeInterceptorService : AccessibilityService() {
         }
         logcatThread?.interrupt()
         logcatThread = null
+        stopTizenWatch()
+        endGuard.run()
         overlay.hide(null)
         EventLog.i("Service destroyed")
     }

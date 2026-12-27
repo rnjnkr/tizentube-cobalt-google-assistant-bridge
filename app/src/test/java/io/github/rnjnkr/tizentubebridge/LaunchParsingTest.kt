@@ -163,4 +163,12 @@ class LaunchParsingTest {
         assertNull(LaunchParsing.spokenTitle("https://www.youtube.com/?command_id=abc&launch=voice&vs=1"))
         assertNull(LaunchParsing.spokenTitle("https://x/?vq=%20%20"))
     }
+
+    @Test fun playbackUrlMatchesVideosAndPlaylistsOnly() {
+        assertTrue(LaunchParsing.isPlaybackUrl("https://www.youtube.com/watch?v=jfKfPfyJRdk"))
+        assertTrue(LaunchParsing.isPlaybackUrl("https://www.youtube.com/playlist?list=OLAK5uy_abc"))
+        assertTrue(LaunchParsing.isPlaybackUrl("https://youtu.be/jfKfPfyJRdk"))
+        assertFalse(LaunchParsing.isPlaybackUrl("tizentube:home"))
+        assertFalse(LaunchParsing.isPlaybackUrl("https://www.youtube.com/tv?voice={\"query\":\"minecraft\"}"))
+    }
 }

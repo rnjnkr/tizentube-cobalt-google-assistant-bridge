@@ -99,6 +99,10 @@ object LaunchParsing {
         return null
     }
 
+    /** True if the URL is a video or playlist link that should start playback (not a search/home page). */
+    fun isPlaybackUrl(url: String): Boolean =
+        (url.contains("v=") || url.contains("list=") || url.contains("youtu.be/")) && !url.contains("voice=")
+
     /**
      * What the user asked for, for the overlay: "play lofi hip hop on YouTube" ->
      * "lofi hip hop", "search for Minecraft videos" -> "Minecraft videos".

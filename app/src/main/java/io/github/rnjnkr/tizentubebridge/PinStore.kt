@@ -85,6 +85,19 @@ class PinStore(private val context: Context) {
         return pins[normalize(heard)]
     }
 
+    /** All currently loaded pins in file order. */
+    @Synchronized
+    fun allPins(): Map<String, String> {
+        reloadIfChanged()
+        return LinkedHashMap(pins)
+    }
+
+    fun filePath(): String? = try {
+        context.getExternalFilesDir(null)?.let { File(it, FILE_NAME).path }
+    } catch (_: Exception) {
+        null
+    }
+
     private fun reloadIfChanged() {
         val file = try {
             context.getExternalFilesDir(null)?.let { File(it, FILE_NAME) }

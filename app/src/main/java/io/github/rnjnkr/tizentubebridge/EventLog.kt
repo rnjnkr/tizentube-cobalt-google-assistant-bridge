@@ -70,6 +70,55 @@ object EventLog {
         }
     }
 
+    data class Stats(val redirects: Int, val pinHits: Int, val recoveries: Int)
+
+    fun readRecent(maxLines: Int = 40): List<String> {
+        val f = file ?: return emptyList()
+        return synchronized(lock) {
+            try {
+                if (!f.exists()) emptyList() else f.readLines().takeLast(maxLines)
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+    }
+
+    fun stats(): Stats {
+        val f = file ?: return Stats(0, 0, 0)
+        return synchronized(lock) {
+            try {
+                if (!f.exists()) return Stats(0, 0, 0)
+                var redirects = 0
+                var pinHits = 0
+                var recoveries = 0
+                val now = System.currentTimeMillis()
+                f.forEachLine { line ->
+                    if (!isFresh(line, now)) return@forEachLine
+                    when {
+                        line.contains("\tRedirecting to TizenTube:") -> redirects++
+                        line.contains("\tPinned query ") -> pinHits++
+                        line.contains("\tRelaunching TizenTube fresh:") -> recoveries++
+                    }
+                }
+                Stats(redirects, pinHits, recoveries)
+            } catch (_: Exception) {
+                Stats(0, 0, 0)
+            }
+        }
+    }
+
+    fun clear() {
+        val f = file ?: return
+        synchronized(lock) {
+            try {
+                if (f.exists()) f.writeText("")
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to clear $FILE_NAME", e)
+            }
+            Unit
+        }
+    }
+
     private fun isFresh(line: String, now: Long): Boolean {
         val ts = line.substringBefore('\t').toLongOrNull() ?: return false
         return now - ts <= MAX_AGE_MS
