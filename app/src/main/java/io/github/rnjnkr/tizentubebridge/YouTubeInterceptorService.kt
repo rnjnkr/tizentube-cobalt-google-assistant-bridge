@@ -85,12 +85,18 @@ class YouTubeInterceptorService : AccessibilityService() {
 
         /**
          * Hard cap for the launch overlay while waiting for playback to start (covers cold starts
-         * and a 3.5s black-screen recovery relaunch).
+         * and a 3.5s check + 3s CLEAR_TASK reload).
          */
-        private const val PLAYBACK_OVERLAY_CAP_MS = 8_000L
+        private const val PLAYBACK_OVERLAY_CAP_MS = 10_000L
 
-        /** Pause after sending Home so TizenTube finishes suspending before recovery relaunch. */
-        private const val RECOVERY_HOME_SETTLE_MS = 800L
+        /** Hard cap for the overlay after the recovery CLEAR_TOP re-dispatch (~4.3s typical start). */
+        private const val RECOVERY_OVERLAY_CAP_MS = 6_000L
+
+        /**
+         * Wait after `FLAG_ACTIVITY_CLEAR_TASK` reloads Cobalt's web app (~2.3s) before sending
+         * the deep-link `CLEAR_TOP` intent so it lands on the freshly un-wedged page.
+         */
+        private const val RECOVERY_DEEPLINK_DELAY_MS = 3_000L
 
         /** Ignore MediaSession playback callbacks right after redirect (may belong to the prior video). */
         private const val MIN_PLAYBACK_REVEAL_DELAY_MS = 400L
@@ -440,7 +446,12 @@ class YouTubeInterceptorService : AccessibilityService() {
             stopTizenWatch()
             try {
                 startActivity(intent)
-                overlay.hideWithin(if (isPlayback) PLAYBACK_OVERLAY_CAP_MS else OVERLAY_AFTER_REDIRECT_MS)
+                val capMs = when {
+                    !isPlayback -> OVERLAY_AFTER_REDIRECT_MS
+                    isRecovery -> RECOVERY_OVERLAY_CAP_MS
+                    else -> PLAYBACK_OVERLAY_CAP_MS
+                }
+                overlay.hideWithin(capMs)
             } catch (e: Exception) {
                 EventLog.e("Failed to launch TizenTube", e)
                 launch?.awaitingPlayback = false
@@ -487,25 +498,30 @@ class YouTubeInterceptorService : AccessibilityService() {
             stopTizenWatch()
             return
         }
-        EventLog.w("TizenTube in foreground with no playback ${FOREGROUND_CHECK_MS / 1000}s after redirect; restarting fresh")
+        EventLog.w("TizenTube in foreground with no playback ${FOREGROUND_CHECK_MS / 1000}s after redirect; reloading Cobalt and re-dispatching")
         overlay.show()
         launch.title?.let { overlay.setTitle(it) }
         overlay.hideWithin(PLAYBACK_OVERLAY_CAP_MS)
         try {
             startActivity(
-                Intent(Intent.ACTION_MAIN).apply {
-                    addCategory(Intent.CATEGORY_HOME)
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                Intent(Intent.ACTION_VIEW).apply {
+                    data = Uri.parse(url)
+                    component = ComponentName(TIZEN_PKG, TIZEN_ACTIVITY)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
                 }
             )
         } catch (e: Exception) {
-            EventLog.e("Failed to go Home for recovery", e)
+            EventLog.e("Failed to reload TizenTube for recovery", e)
+            launch.awaitingPlayback = false
+            overlay.hide("recovery failed")
+            return
         }
         mainHandler.postDelayed({
-            if (current?.id == launchId) {
+            val active = current ?: return@postDelayed
+            if (active.id == launchId && active.awaitingPlayback) {
                 redirectTo(url, launchId, isRecovery = true)
             }
-        }, RECOVERY_HOME_SETTLE_MS)
+        }, RECOVERY_DEEPLINK_DELAY_MS)
     }
 
     /**
